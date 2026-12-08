@@ -1,0 +1,512 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+/*
+ * SPDX-License-Identifier: MIT
+ */
+package org.ta4j.core.analysis;
+
+import java.util.ConcurrentModificationException;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.stream.Stream;
+import org.ta4j.core.BarSeries;
+import org.ta4j.core.BaseTradingRecord;
+import org.ta4j.core.Position;
+import org.ta4j.core.Trade;
+import org.ta4j.core.TradingRecord;
+import org.ta4j.core.criteria.ReturnRepresentation;
+import org.ta4j.core.criteria.ReturnRepresentationPolicy;
+import org.ta4j.core.num.NaN;
+import org.ta4j.core.num.Num;
+
+/**
+ * Allows to compute the return rate of a price time-series.
+ * <p>
+ * Returns are calculated and formatted according to the specified
+ * {@link ReturnRepresentation}. Use {@link ReturnRepresentation#LOG} for log
+ * returns, or {@link ReturnRepresentation#DECIMAL},
+ * {@link ReturnRepresentation#MULTIPLICATIVE}, or
+ * {@link ReturnRepresentation#PERCENTAGE} for arithmetic returns in different
+ * formats.
+ * <p>
+ * The default representation (when not explicitly specified) is obtained from
+ * {@link ReturnRepresentationPolicy#getDefaultRepresentation()}.
+ *
+ * <p>
+ * The return values are materialized positionally from the captured series
+ * begin index through the logical series end captured with them. Positions are
+ * never priced after that end: one still open there is marked at its last close
+ * rather than at an exit that happened later. {@link #getValue(int)} returns
+ * {@link NaN#NaN} outside that materialized range.
+ *
+ * @see ReturnRepresentation
+ * @see ReturnRepresentationPolicy
+ */
+public class Returns implements PerformanceIndicator {
+
+    private final ReturnRepresentation representation;
+    private final EquityCurveMode equityCurveMode;
+
+    /** The bar series. */
+    private final BarSeries barSeries;
+
+    /**
+     * The raw return rates (before formatting).
+     * <p>
+     * Stores log returns if {@code representation == LOG}, otherwise stores
+     * arithmetic returns in DECIMAL format (0-based, e.g., 0.12 for +12%). Used by
+     * {@link #getRawValues()} for statistical calculations.
+     */
+    private final List<Num> rawValues;
+
+    /**
+     * The formatted return rates (according to the configured representation).
+     * <p>
+     * Values are formatted during calculation using
+     * {@link ReturnRepresentation#toRepresentationFromRateOfReturn(Num)} for
+     * arithmetic returns, or returned as-is for log returns.
+     */
+    private final List<Num> values;
+
+    private final OffsetNumBuffer returnFactors;
+
+    /**
+     * True when a position entered before the retained window marked the first
+     * retained slot against its entry price, giving that slot a defined return even
+     * though no prior in-window close exists.
+     */
+    private boolean firstRetainedSlotSeeded;
+
+    /**
+     * The window captured when the return buffers were materialized. Later rolling
+     * advances of the borrowed series must not rebase lookups, or old returns leak
+     * onto never-calculated bars.
+     */
+    private final AnalysisPositionSupport.Window window;
+
+    /**
+     * Constructor.
+     *
+     * @param barSeries            the bar series
+     * @param tradingRecord        the trading record
+     * @param finalIndex           the index up to which the returns of open
+     *                             positions are considered
+     * @param representation       the return representation (determines both
+     *                             calculation method and output format)
+     * @param equityCurveMode      the calculation mode
+     * @param openPositionHandling how to handle open positions
+     * @since 0.22.2
+     */
+    public Returns(BarSeries barSeries, TradingRecord tradingRecord, int finalIndex,
+            ReturnRepresentation representation, EquityCurveMode equityCurveMode,
+            OpenPositionHandling openPositionHandling) {
+        this(barSeries, tradingRecord, finalIndex, representation, equityCurveMode, openPositionHandling, false);
+    }
+
+    private Returns(BarSeries barSeries, TradingRecord tradingRecord, int finalIndex,
+            ReturnRepresentation representation, EquityCurveMode equityCurveMode,
+            OpenPositionHandling openPositionHandling, boolean useRecordEnd) {
+        this.barSeries = Objects.requireNonNull(barSeries, "barSeries");
+        this.representation = Objects.requireNonNull(representation);
+        this.equityCurveMode = Objects.requireNonNull(equityCurveMode);
+        TradingRecord record = Objects.requireNonNull(tradingRecord);
+        OpenPositionHandling handling = Objects.requireNonNull(openPositionHandling);
+        Materialized materialized = AnalysisPositionSupport.materialize(this, barSeries, record, 0, finalIndex,
+                useRecordEnd, false, true, handling, (captured, positions, costs) -> {
+                    Num initial = this.representation == ReturnRepresentation.LOG ? this.barSeries.numFactory().zero()
+                            : this.barSeries.numFactory().one();
+                    OffsetNumBuffer factors = AnalysisPositionSupport.buffer(captured, initial, NaN.NaN);
+                    boolean seeded = false;
+                    for (Position position : positions) {
+                        seeded |= calculatePosition(position, captured.finalIndex(), captured, factors,
+                                costs.get(position));
+                    }
+                    return new Materialized(captured, factors, seeded);
+                });
+        this.window = materialized.window();
+        this.returnFactors = materialized.factors();
+        this.firstRetainedSlotSeeded = materialized.firstRetainedSlotSeeded();
+        this.rawValues = new ArrayList<>(returnFactors.size());
+        this.values = new ArrayList<>(returnFactors.size());
+        buildReturns();
+    }
+
+    /**
+     * One materialization attempt's factors; the seeding flag travels with them so
+     * a discarded attempt cannot leave it set.
+     */
+    private record Materialized(AnalysisPositionSupport.Window window, OffsetNumBuffer factors,
+            boolean firstRetainedSlotSeeded) {
+    }
+
+    /**
+     * Constructor with default representation from
+     * {@link ReturnRepresentationPolicy#getDefaultRepresentation()}.
+     *
+     * @param barSeries the bar series
+     * @param position  a single position
+     */
+    public Returns(BarSeries barSeries, Position position) {
+        this(barSeries, position, ReturnRepresentationPolicy.getDefaultRepresentation(),
+                EquityCurveMode.MARK_TO_MARKET);
+    }
+
+    /**
+     * Constructor with default representation from
+     * {@link ReturnRepresentationPolicy#getDefaultRepresentation()}.
+     *
+     * @param barSeries       the bar series
+     * @param position        a single position
+     * @param equityCurveMode the calculation mode
+     * @since 0.22.2
+     */
+    public Returns(BarSeries barSeries, Position position, EquityCurveMode equityCurveMode) {
+        this(barSeries, position, ReturnRepresentationPolicy.getDefaultRepresentation(), equityCurveMode);
+    }
+
+    /**
+     * Constructor.
+     *
+     * @param barSeries      the bar series
+     * @param position       a single position
+     * @param representation the return representation (determines both calculation
+     *                       method and output format)
+     */
+    public Returns(BarSeries barSeries, Position position, ReturnRepresentation representation) {
+        this(barSeries, position, representation, EquityCurveMode.MARK_TO_MARKET);
+    }
+
+    /**
+     * Constructor.
+     *
+     * @param barSeries       the bar series
+     * @param position        a single position
+     * @param representation  the return representation (determines both calculation
+     *                        method and output format)
+     * @param equityCurveMode the calculation mode
+     * @since 0.22.2
+     */
+    public Returns(BarSeries barSeries, Position position, ReturnRepresentation representation,
+            EquityCurveMode equityCurveMode) {
+        this(barSeries, new BaseTradingRecord(position), representation, equityCurveMode);
+    }
+
+    /**
+     * Constructor.
+     *
+     * @param barSeries       the bar series
+     * @param tradingRecord   the trading record
+     * @param representation  the return representation (determines both calculation
+     *                        method and output format)
+     * @param equityCurveMode the calculation mode
+     * @since 0.22.2
+     */
+    public Returns(BarSeries barSeries, TradingRecord tradingRecord, ReturnRepresentation representation,
+            EquityCurveMode equityCurveMode) {
+        this(barSeries, tradingRecord, 0, representation, equityCurveMode, OpenPositionHandling.MARK_TO_MARKET, true);
+    }
+
+    /**
+     * Constructor with default representation from
+     * {@link ReturnRepresentationPolicy#getDefaultRepresentation()}.
+     *
+     * @param barSeries     the bar series
+     * @param tradingRecord the trading record
+     */
+    public Returns(BarSeries barSeries, TradingRecord tradingRecord) {
+        this(barSeries, tradingRecord, ReturnRepresentationPolicy.getDefaultRepresentation(),
+                EquityCurveMode.MARK_TO_MARKET);
+    }
+
+    /**
+     * Constructor with default representation from
+     * {@link ReturnRepresentationPolicy#getDefaultRepresentation()}.
+     *
+     * @param barSeries       the bar series
+     * @param tradingRecord   the trading record
+     * @param equityCurveMode the calculation mode
+     * @since 0.22.2
+     */
+    public Returns(BarSeries barSeries, TradingRecord tradingRecord, EquityCurveMode equityCurveMode) {
+        this(barSeries, tradingRecord, ReturnRepresentationPolicy.getDefaultRepresentation(), equityCurveMode);
+    }
+
+    /**
+     * Constructor.
+     *
+     * @param barSeries      the bar series
+     * @param tradingRecord  the trading record
+     * @param representation the return representation (determines both calculation
+     *                       method and output format)
+     */
+    public Returns(BarSeries barSeries, TradingRecord tradingRecord, ReturnRepresentation representation) {
+        this(barSeries, tradingRecord, representation, EquityCurveMode.MARK_TO_MARKET);
+    }
+
+    /**
+     * Constructor.
+     *
+     * @param barSeries            the bar series
+     * @param tradingRecord        the trading record
+     * @param representation       the return representation (determines both
+     *                             calculation method and output format)
+     * @param openPositionHandling how to handle open positions
+     * @since 0.22.2
+     */
+    public Returns(BarSeries barSeries, TradingRecord tradingRecord, ReturnRepresentation representation,
+            OpenPositionHandling openPositionHandling) {
+        this(barSeries, tradingRecord, 0, representation, EquityCurveMode.MARK_TO_MARKET, openPositionHandling, true);
+    }
+
+    /**
+     * Constructor.
+     *
+     * @param barSeries            the bar series
+     * @param tradingRecord        the trading record
+     * @param representation       the return representation (determines both
+     *                             calculation method and output format)
+     * @param equityCurveMode      the calculation mode
+     * @param openPositionHandling how to handle open positions
+     * @since 0.22.2
+     */
+    public Returns(BarSeries barSeries, TradingRecord tradingRecord, ReturnRepresentation representation,
+            EquityCurveMode equityCurveMode, OpenPositionHandling openPositionHandling) {
+        this(barSeries, tradingRecord, 0, representation, equityCurveMode, openPositionHandling, true);
+    }
+
+    /**
+     * @return the return rates (formatted according to the configured
+     *         representation)
+     */
+    public List<Num> getValues() {
+        return List.copyOf(values);
+    }
+
+    /**
+     * @param index the bar index
+     * @return the return rate value at the index-th position (formatted according
+     *         to the configured representation), or {@link NaN#NaN} outside the
+     *         materialized range captured by this instance
+     */
+    @Override
+    public Num getValue(int index) {
+        long position = (long) index - window.beginIndex();
+        if (position < 0 || position >= values.size()) {
+            return NaN.NaN;
+        }
+        return values.get((int) position);
+    }
+
+    /**
+     * @return formatted values over the captured materialized window, independent
+     *         of later changes to the borrowed series bounds
+     * @since 0.25.1
+     */
+    @Override
+    public Stream<Num> stream() {
+        return values.stream();
+    }
+
+    /**
+     * @return the raw return rates (before formatting)
+     */
+    public List<Num> getRawValues() {
+        return List.copyOf(rawValues);
+    }
+
+    @Override
+    public int getCountOfUnstableBars() {
+        return 0;
+    }
+
+    @Override
+    @SuppressFBWarnings(value = "EI_EXPOSE_REP", justification = "Returns the borrowed caller series by contract.")
+    public BarSeries getBarSeries() {
+        return barSeries;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * @since 0.25.1
+     */
+    @Override
+    public int getBeginIndex() {
+        return window.beginIndex();
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * @since 0.25.1
+     */
+    @Override
+    public int getEndIndex() {
+        return window.endIndex();
+    }
+
+    /**
+     * @return the number of materialized returns. The leading no-prior-close
+     *         placeholder is only excluded when the first slot carries no real
+     *         return.
+     */
+    public int getSize() {
+        if (returnFactors.isEmpty()) {
+            return 0;
+        }
+        return returnFactors.size() - (firstRetainedSlotSeeded ? 0 : 1);
+    }
+
+    /**
+     * Calculates the returns for a single position.
+     *
+     * @param position   a single position
+     * @param finalIndex the index up to which the returns of open positions are
+     *                   considered
+     * @throws ConcurrentModificationException if a bar this curve was materialized
+     *                                         from was evicted, replaced or updated
+     *                                         since
+     * @since 0.22.2
+     */
+    @Override
+    public void calculatePosition(Position position, int finalIndex) {
+        AnalysisPositionSupport.PricedPosition priced = AnalysisPositionSupport.pricePosition(this, barSeries, position,
+                finalIndex, window, false);
+        if (priced == null) {
+            return;
+        }
+        boolean[] seeded = new boolean[1];
+        AnalysisPositionSupport.updateCapturedCurve(barSeries, window, priced, returnFactors,
+                staged -> seeded[0] = calculatePosition(position, finalIndex, window, staged, priced));
+        // Reached only once the staged factors were verified and published.
+        firstRetainedSlotSeeded |= seeded[0];
+        rawValues.clear();
+        values.clear();
+        buildReturns();
+    }
+
+    /**
+     * Combines a position's returns into {@code factors}.
+     *
+     * @return whether a return was written into the first retained slot
+     */
+    private boolean calculatePosition(Position position, int finalIndex, AnalysisPositionSupport.Window captured,
+            OffsetNumBuffer factors, AnalysisPositionSupport.PricedPosition priced) {
+        Trade entry = position.getEntry();
+        if (entry == null) {
+            return false;
+        }
+        // Priced only through the last captured bar, even when a later final index
+        // is requested of a bounded curve.
+        int lastCapturedIndex = captured.bufferEndIndex();
+        int entryIndex = entry.getIndex();
+        if (entryIndex > finalIndex || entryIndex > lastCapturedIndex) {
+            return false;
+        }
+        int endIndex = determineEndIndex(position, finalIndex, lastCapturedIndex);
+        int seriesBegin = captured.beginIndex();
+        if (endIndex < seriesBegin) {
+            return false;
+        }
+
+        boolean isLongTrade = entry.isBuy();
+        if (equityCurveMode == EquityCurveMode.MARK_TO_MARKET) {
+            boolean[] seeded = new boolean[1];
+            AnalysisPositionSupport.ExitMark exit = AnalysisPositionSupport.markToMarket(this, barSeries, position,
+                    priced, endIndex, seriesBegin, endIndex - 1,
+                    (index, netPrice, previousPrice) -> seeded[0] |= combineReturnAtIndex(index,
+                            strategyReturn(calculateReturn(netPrice, previousPrice), isLongTrade), captured, factors));
+            return combineReturnAtIndex(endIndex,
+                    strategyReturn(calculateReturn(exit.netPrice(), exit.previousPrice()), isLongTrade), captured,
+                    factors) | seeded[0];
+        }
+
+        Trade exit = position.getExit();
+        if (exit != null && endIndex >= exit.getIndex()) {
+            Num netExit = addCost(exit.getNetPrice(), priced.holdingCostPerAsset(entry.getAmount()), isLongTrade);
+            return combineReturnAtIndex(exit.getIndex(),
+                    strategyReturn(calculateReturn(netExit, entry.getNetPrice()), isLongTrade), captured, factors);
+        }
+        return false;
+    }
+
+    /**
+     * @return the equity curve mode used for this return series
+     * @since 0.22.2
+     */
+    @Override
+    public EquityCurveMode getEquityCurveMode() {
+        return equityCurveMode;
+    }
+
+    /**
+     * Calculates the raw return between two prices.
+     *
+     * @param xNew the new price
+     * @param xOld the old price
+     * @return the raw return (log return if representation is LOG, arithmetic
+     *         return otherwise)
+     */
+    private Num calculateReturn(Num xNew, Num xOld) {
+        if (representation == ReturnRepresentation.LOG) {
+            // r_i = ln(P_i/P_(i-1))
+            return (xNew.dividedBy(xOld)).log();
+        }
+        // r_i = P_i/P_(i-1) - 1 (arithmetic return, which is DECIMAL format)
+        Num one = barSeries.numFactory().one();
+        return xNew.dividedBy(xOld).minus(one);
+    }
+
+    private Num toFactor(Num strategyReturn) {
+        Num one = barSeries.numFactory().one();
+        return strategyReturn.plus(one);
+    }
+
+    /** Signs a position's price return: short positions gain when prices fall. */
+    private Num strategyReturn(Num rawReturn, boolean isLongTrade) {
+        return isLongTrade ? rawReturn : rawReturn.multipliedBy(barSeries.numFactory().minusOne());
+    }
+
+    /**
+     * Combines one return into {@code factors}.
+     *
+     * @return whether the return was written into the first retained slot, which
+     *         makes that slot a real return: a position that exits on the first
+     *         retained bar (entered there or, valued at that bar's close, before
+     *         the window)
+     */
+    private boolean combineReturnAtIndex(int index, Num strategyReturn, AnalysisPositionSupport.Window captured,
+            OffsetNumBuffer factors) {
+        if (!factors.contains(index)) {
+            return false;
+        }
+        if (representation == ReturnRepresentation.LOG) {
+            factors.add(index, strategyReturn);
+        } else {
+            factors.multiply(index, toFactor(strategyReturn));
+        }
+        return index == captured.beginIndex();
+    }
+
+    private void buildReturns() {
+        Num one = barSeries.numFactory().one();
+        for (int i = 0; i < returnFactors.size(); i++) {
+            if (i == 0 && !firstRetainedSlotSeeded) {
+                // No prior in-window close exists for the first retained bar;
+                // positions held into the window are valued from its close.
+                rawValues.add(NaN.NaN);
+                values.add(NaN.NaN);
+            } else if (representation == ReturnRepresentation.LOG) {
+                Num logReturn = returnFactors.at(i);
+                rawValues.add(logReturn);
+                values.add(logReturn);
+            } else {
+                Num rawReturn = returnFactors.at(i).minus(one);
+                rawValues.add(rawReturn);
+                values.add(representation.toRepresentationFromRateOfReturn(rawReturn));
+            }
+        }
+    }
+
+}

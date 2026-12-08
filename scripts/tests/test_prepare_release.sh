@@ -1,0 +1,398 @@
+#!/usr/bin/env bash
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+set -euo pipefail
+
+# =============================================================================
+# test_prepare_release.sh
+#
+# Tests the responsibilities of prepare-release.sh:
+#   - CHANGELOG transformation
+#   - README version updates
+#   - Release notes file creation
+#   - Output variables
+# =============================================================================
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SCRIPT="$ROOT/scripts/prepare-release.sh"
+
+cleanup() {
+  if [[ -n "${TMP:-}" && -d "$TMP" ]]; then
+    rm -rf "$TMP"
+  fi
+  return 0
+}
+trap cleanup EXIT
+
+fail() { echo "[FAIL] $1" >&2; exit 1; }
+pass() { echo "[PASS] $1"; }
+
+expect_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local msg="$3"
+  if ! grep -Fq "$needle" <<<"$haystack"; then
+    fail "$msg (missing: '$needle')"
+  fi
+}
+
+expect_file_contains() {
+  local file="$1"
+  local needle="$2"
+  local msg="$3"
+  if ! grep -Fq -- "$needle" "$file"; then
+    fail "$msg (missing: '$needle')"
+  fi
+}
+
+expect_file_matches() {
+  local file="$1"
+  local regex="$2"
+  local msg="$3"
+  if ! grep -Eq -- "$regex" "$file"; then
+    fail "$msg (regex mismatch: '$regex')"
+  fi
+}
+
+run_test() {
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/prepare-release-test.XXXXXX")"
+  mkdir -p "$TMP/scripts"
+  cp "$SCRIPT" "$TMP/scripts/prepare-release.sh"
+  chmod +x "$TMP/scripts/prepare-release.sh"
+
+  pushd "$TMP" >/dev/null || exit 1
+}
+
+finish_test() {
+  popd >/dev/null || exit 1
+  rm -rf "$TMP"
+}
+
+# -----------------------------------------------------------------------------
+# TEST 1: Basic Release Flow
+# -----------------------------------------------------------------------------
+test_basic_flow() {
+  echo "Running test_basic_flow"
+
+  run_test
+
+  cat > CHANGELOG.md <<'EOF'
+## Unreleased
+
+- Added new Indicator ABC.
+
+EOF
+
+  cat > README.md <<'EOF'
+[![Release version](https://img.shields.io/github/v/release/ta4j/ta4j?display_name=tag&color=blue&label=Version)](https://github.com/ta4j/ta4j/releases/latest)
+<!-- TA4J_VERSION_BLOCK:core:stable:begin -->
+<dependency>
+  <artifactId>ta4j-core</artifactId>
+  <version>0.0.1</version>
+</dependency>
+<!-- TA4J_VERSION_BLOCK:core:stable:end -->
+
+<!-- TA4J_VERSION_BLOCK:core:snapshot:begin -->
+<dependency>
+  <artifactId>ta4j-core</artifactId>
+  <version>0.0.2-SNAPSHOT</version>
+</dependency>
+<!-- TA4J_VERSION_BLOCK:core:snapshot:end -->
+
+<!-- TA4J_VERSION_BLOCK:examples:stable:begin -->
+<dependency>
+  <artifactId>ta4j-examples</artifactId>
+  <version>0.0.1</version>
+</dependency>
+<!-- TA4J_VERSION_BLOCK:examples:stable:end -->
+
+<!-- TA4J_VERSION_BLOCK:examples:snapshot:begin -->
+<dependency>
+  <artifactId>ta4j-examples</artifactId>
+  <version>0.0.2-SNAPSHOT</version>
+</dependency>
+<!-- TA4J_VERSION_BLOCK:examples:snapshot:end -->
+EOF
+
+  OUT="$(scripts/prepare-release.sh 1.3.0)"
+
+  expect_contains "$OUT" "release_version=1.3.0" "script should print release version"
+  expect_contains "$OUT" "release_notes_file=release/1.3.0.md" "script should print release notes file path"
+
+  expect_file_contains CHANGELOG.md "## Unreleased" "Unreleased should be preserved"
+  expect_file_contains CHANGELOG.md "- _No changes yet._" "Unreleased should be reset with placeholder"
+
+  if grep -Fq 'Added new Indicator ABC.' CHANGELOG.md; then
+    fail "released notes should not remain in CHANGELOG.md"
+  fi
+
+  expect_file_contains release/1.3.0.md "Added new Indicator ABC." "release notes file should include notes"
+  expect_file_matches release/1.3.0.md "^## 1\\.3\\.0 \\([0-9]{4}-[0-9]{2}-[0-9]{2}\\)" "release notes should have correct header"
+
+  expect_file_contains README.md "<version>1.3.0</version>" "README version should be updated"
+  expect_file_contains README.md "<version>1.3.1-SNAPSHOT</version>" "README snapshot version should be incremented and preserved"
+  expect_file_contains README.md '[![Release version](https://img.shields.io/github/v/release/ta4j/ta4j?display_name=tag&color=blue&label=Version)](https://github.com/ta4j/ta4j/releases/latest)' "badge must remain bound to published releases during candidate preparation"
+  if grep -Fq 'releases/tag/1.3.0' README.md || grep -Fq 'badge/Version-1.3.0' README.md; then
+    fail "a prepared candidate must not change the published version badge"
+  fi
+  cp release/1.3.0.md original-notes.md
+  if scripts/prepare-release.sh 1.3.0 >/dev/null 2>&1; then
+    fail "existing release notes must not be overwritten"
+  fi
+  cmp original-notes.md release/1.3.0.md || fail "existing release notes were modified"
+
+  finish_test
+  pass "test_basic_flow"
+}
+
+# -----------------------------------------------------------------------------
+# TEST 2: Missing Unreleased Section
+# -----------------------------------------------------------------------------
+test_missing_unreleased() {
+  echo "Running test_missing_unreleased"
+
+  run_test
+
+  cat > CHANGELOG.md <<'EOF'
+## 1.2.0 (2023-12-01)
+- Old release
+EOF
+
+  cat > README.md <<'EOF'
+[![Release version](https://img.shields.io/github/v/release/ta4j/ta4j?display_name=tag&color=blue&label=Version)](https://github.com/ta4j/ta4j/releases/latest)
+<!-- TA4J_VERSION_BLOCK:core:stable:begin -->
+<version>0.0.1</version>
+<!-- TA4J_VERSION_BLOCK:core:stable:end -->
+<!-- TA4J_VERSION_BLOCK:core:snapshot:begin -->
+<version>0.0.1-SNAPSHOT</version>
+<!-- TA4J_VERSION_BLOCK:core:snapshot:end -->
+<!-- TA4J_VERSION_BLOCK:examples:stable:begin -->
+<version>0.0.1</version>
+<!-- TA4J_VERSION_BLOCK:examples:stable:end -->
+<!-- TA4J_VERSION_BLOCK:examples:snapshot:begin -->
+<version>0.0.1-SNAPSHOT</version>
+<!-- TA4J_VERSION_BLOCK:examples:snapshot:end -->
+EOF
+
+  if scripts/prepare-release.sh 1.3.0 >/dev/null 2>&1; then
+    fail "missing Unreleased heading must stop release"
+  fi
+  expect_file_contains CHANGELOG.md "- Old release" "history must survive validation failure"
+
+  finish_test
+  pass "test_missing_unreleased"
+}
+
+# -----------------------------------------------------------------------------
+# TEST 3: Empty CHANGELOG
+# -----------------------------------------------------------------------------
+test_empty_changelog() {
+  echo "Running test_empty_changelog"
+
+  run_test
+
+  printf '## Unreleased\n' > CHANGELOG.md
+  cat > README.md <<'EOF'
+[![Release version](https://img.shields.io/github/v/release/ta4j/ta4j?display_name=tag&color=blue&label=Version)](https://github.com/ta4j/ta4j/releases/latest)
+<!-- TA4J_VERSION_BLOCK:core:stable:begin -->
+<version>0.0.1</version>
+<!-- TA4J_VERSION_BLOCK:core:stable:end -->
+<!-- TA4J_VERSION_BLOCK:core:snapshot:begin -->
+<version>0.0.1-SNAPSHOT</version>
+<!-- TA4J_VERSION_BLOCK:core:snapshot:end -->
+<!-- TA4J_VERSION_BLOCK:examples:stable:begin -->
+<version>0.0.1</version>
+<!-- TA4J_VERSION_BLOCK:examples:stable:end -->
+<!-- TA4J_VERSION_BLOCK:examples:snapshot:begin -->
+<version>0.0.1-SNAPSHOT</version>
+<!-- TA4J_VERSION_BLOCK:examples:snapshot:end -->
+EOF
+
+  OUT="$(scripts/prepare-release.sh 1.0.0)"
+
+  expect_file_contains CHANGELOG.md "## Unreleased" "should add Unreleased"
+  expect_file_contains release/1.0.0.md "## 1.0.0" "should add release notes"
+  expect_file_contains CHANGELOG.md "- _No changes yet._" "should add placeholder"
+
+  finish_test
+  pass "test_empty_changelog"
+}
+
+# -----------------------------------------------------------------------------
+# TEST 4: Snapshot Version Increment (major.minor.patch)
+# -----------------------------------------------------------------------------
+test_snapshot_patch_increment() {
+  echo "Running test_snapshot_patch_increment"
+
+  run_test
+
+  cat > CHANGELOG.md <<'EOF'
+## Unreleased
+
+- Some change.
+EOF
+
+  cat > README.md <<'EOF'
+[![Release version](https://img.shields.io/github/v/release/ta4j/ta4j?display_name=tag&color=blue&label=Version)](https://github.com/ta4j/ta4j/releases/latest)
+<!-- TA4J_VERSION_BLOCK:core:stable:begin -->
+<dependency>
+  <artifactId>ta4j-core</artifactId>
+  <version>0.1</version>
+</dependency>
+<!-- TA4J_VERSION_BLOCK:core:stable:end -->
+
+<!-- TA4J_VERSION_BLOCK:core:snapshot:begin -->
+<dependency>
+  <artifactId>ta4j-core</artifactId>
+  <version>0.2-SNAPSHOT</version>
+</dependency>
+<!-- TA4J_VERSION_BLOCK:core:snapshot:end -->
+
+<!-- TA4J_VERSION_BLOCK:examples:stable:begin -->
+<dependency>
+  <artifactId>ta4j-examples</artifactId>
+  <version>0.1</version>
+</dependency>
+<!-- TA4J_VERSION_BLOCK:examples:stable:end -->
+
+<!-- TA4J_VERSION_BLOCK:examples:snapshot:begin -->
+<dependency>
+  <artifactId>ta4j-examples</artifactId>
+  <version>0.2-SNAPSHOT</version>
+</dependency>
+<!-- TA4J_VERSION_BLOCK:examples:snapshot:end -->
+EOF
+
+  scripts/prepare-release.sh 2.7.4 >/dev/null
+
+  expect_file_contains README.md "<version>2.7.4</version>" "README stable version should be updated"
+  expect_file_contains README.md "<version>2.7.5-SNAPSHOT</version>" "README snapshot version should increment patch and preserve suffix"
+
+  finish_test
+  pass "test_snapshot_patch_increment"
+}
+
+# -----------------------------------------------------------------------------
+# TEST 5: Missing README Sentinel
+# -----------------------------------------------------------------------------
+test_missing_readme_sentinel() {
+  echo "Running test_missing_readme_sentinel"
+
+  run_test
+
+  cat > CHANGELOG.md <<'EOF'
+## Unreleased
+
+- Some change.
+EOF
+
+  cat > README.md <<'EOF'
+[![Release version](https://img.shields.io/github/v/release/ta4j/ta4j?display_name=tag&color=blue&label=Version)](https://github.com/ta4j/ta4j/releases/latest)
+<!-- TA4J_VERSION_BLOCK:core:stable:begin -->
+<version>0.1</version>
+<!-- TA4J_VERSION_BLOCK:core:stable:end -->
+EOF
+
+  if scripts/prepare-release.sh 1.0.0 >/dev/null 2>&1; then
+    fail "script should fail when README sentinels are missing"
+  fi
+
+  finish_test
+  pass "test_missing_readme_sentinel"
+}
+
+# -----------------------------------------------------------------------------
+# TEST 6: Invalid Release Version
+# -----------------------------------------------------------------------------
+test_invalid_release_version() {
+  echo "Running test_invalid_release_version"
+
+  run_test
+
+  cat > CHANGELOG.md <<'EOF'
+## Unreleased
+
+- Some change.
+EOF
+
+  cat > README.md <<'EOF'
+[![Release version](https://img.shields.io/github/v/release/ta4j/ta4j?display_name=tag&color=blue&label=Version)](https://github.com/ta4j/ta4j/releases/latest)
+<!-- TA4J_VERSION_BLOCK:core:stable:begin -->
+<version>0.1</version>
+<!-- TA4J_VERSION_BLOCK:core:stable:end -->
+<!-- TA4J_VERSION_BLOCK:core:snapshot:begin -->
+<version>0.1-SNAPSHOT</version>
+<!-- TA4J_VERSION_BLOCK:core:snapshot:end -->
+<!-- TA4J_VERSION_BLOCK:examples:stable:begin -->
+<version>0.1</version>
+<!-- TA4J_VERSION_BLOCK:examples:stable:end -->
+<!-- TA4J_VERSION_BLOCK:examples:snapshot:begin -->
+<version>0.1-SNAPSHOT</version>
+<!-- TA4J_VERSION_BLOCK:examples:snapshot:end -->
+EOF
+
+  if scripts/prepare-release.sh 1.3 >/dev/null 2>&1; then
+    fail "script should fail when release version is not major.minor.patch"
+  fi
+
+  expect_file_contains CHANGELOG.md "## Unreleased" "changelog should remain unchanged on version error"
+  expect_file_contains CHANGELOG.md "- Some change." "changelog entries should remain unchanged on version error"
+
+  finish_test
+  pass "test_invalid_release_version"
+}
+
+# -----------------------------------------------------------------------------
+test_repository_release_preparation() {
+  echo "Running test_repository_release_preparation"
+  run_test
+
+  # Exercise the real pending changelog and README without touching the checkout.
+  cp "$ROOT/CHANGELOG.md" "$ROOT/README.md" .
+  cp -R "$ROOT/release" release
+  local version
+  version=$(python3 - "$ROOT/pom.xml" <<'PY'
+import sys
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1]).getroot()
+major, minor, patch = map(int, root.find("{*}version").text.removesuffix("-SNAPSHOT").split("."))
+while Path(f"release/{major}.{minor}.{patch}.md").exists():
+    patch += 1
+print(f"{major}.{minor}.{patch}")
+PY
+)
+  scripts/prepare-release.sh "$version" >/dev/null
+
+  python3 - "$ROOT" "$version" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+version = sys.argv[2]
+pending = (root / "CHANGELOG.md").read_text().split("\n", 1)[1].strip()
+if not pending or pending == "- _No changes yet._":
+    pending = "_No notable changes recorded._"
+notes = Path(f"release/{version}.md").read_text()
+assert notes.split("\n", 1)[1].strip() == pending, "Pending changes were not archived intact"
+assert Path("CHANGELOG.md").read_text() == "## Unreleased\n\n- _No changes yet._\n"
+for archive in (root / "release").glob("*.md"):
+    assert (Path("release") / archive.name).read_bytes() == archive.read_bytes(), archive.name
+PY
+  finish_test
+  pass "test_repository_release_preparation"
+}
+
+main() {
+  test_basic_flow
+  test_missing_unreleased
+  test_empty_changelog
+  test_snapshot_patch_increment
+  test_missing_readme_sentinel
+  test_invalid_release_version
+  test_repository_release_preparation
+
+  echo "All tests passed."
+}
+
+main "$@"
